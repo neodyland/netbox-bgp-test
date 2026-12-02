@@ -1,0 +1,45 @@
+---
+# Render the BGP configuration for every router discovered in NetBox.  This
+# play touches the controller only; it never connects to the routers.
+- name: NetBox のデータから VyOS 設定を生成
+  hosts: netbox_routers
+  connection: local
+  gather_facts: false
+  vars_files:
+    - ../vars/common.yml
+  tasks:
+    - name: NetBox の BGP 情報 (config_context) を確認
+      ansible.builtin.assert:
+        that:
+          - bgp_asn is defined
+          - bgp_router_id is defined
+        fail_msg: >-
+          {{ inventory_hostname }} の config_context.bgp (asn, router_id) が
+          NetBox に設定されていません。
+
+    - name: セッションの local_as がデバイスの ASN と一致するか確認
+      ansible.builtin.assert:
+        that:
+          - item.local_as.asn | int == bgp_asn | int
+        fail_msg: >-
+          {{ inventory_hostname }}: セッション "{{ item.name }}" の local_as
+          ({{ item.local_as.asn }}) がデバイスの ASN ({{ bgp_asn }}) と一致しません。
+      loop: "{{ bgp_sessions }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: 生成先ディレクトリを作成
+      ansible.builtin.file:
+        path: "{{ build_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: VyOS 設定をレンダリング
+      ansible.builtin.template:
+        src: ../templates/vyos_bgp.j2
+        dest: "{{ build_dir }}/{{ inventory_hostname }}.set"
+        mode: "0644"
+
+    - name: 生成した設定を表示
+      ansible.builtin.debug:
+        msg: "{{ lookup('ansible.builtin.file', build_dir + '/' + inventory_hostname + '.set').splitlines() }}"

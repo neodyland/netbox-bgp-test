@@ -1,0 +1,4 @@
+---
+# Generate the VyOS command files without touching any router.
+- import_playbook: _discover.yml
+- import_playbook: _render_bgp.yml

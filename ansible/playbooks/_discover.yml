@@ -1,0 +1,67 @@
+---
+# Discover the VyOS routers and their active BGP sessions in NetBox and turn
+# them into Ansible hosts.  Everything downstream is driven by this data.
+- name: NetBox からルータと BGP ピアを取得
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - ../vars/common.yml
+  tasks:
+    - name: NETBOX_TOKEN が設定されているか確認
+      ansible.builtin.assert:
+        that:
+          - netbox_token | length > 0
+        fail_msg: "NETBOX_TOKEN が空です。'make token' を実行して .env にトークンを保存してください。"
+        quiet: true
+
+    - name: ルータ一覧を取得 (role=router)
+      ansible.builtin.uri:
+        url: "{{ netbox_url }}/api/dcim/devices/?role=router&status=active&limit=1000"
+        headers:
+          Authorization: "{{ netbox_auth_header }}"
+        validate_certs: false
+        status_code: 200
+      register: nb_devices
+
+    - name: 有効な BGP セッション一覧を取得
+      ansible.builtin.uri:
+        url: "{{ netbox_url }}/api/plugins/bgp/session/?status=active&limit=1000"
+        headers:
+          Authorization: "{{ netbox_auth_header }}"
+        validate_certs: false
+        status_code: 200
+      register: nb_sessions
+
+    - name: NetBox にルータが登録されているか確認
+      ansible.builtin.assert:
+        that:
+          - nb_devices.json.count > 0
+        fail_msg: "NetBox に role=router のデバイスがありません。'make seed' を実行してください。"
+
+    - name: NetBox のルータを Ansible ホストとして登録
+      ansible.builtin.add_host:
+        name: "{{ item.name }}"
+        groups: netbox_routers
+        ansible_host: "{{ item.primary_ip4.address.split('/') | first }}"
+        netbox_device_id: "{{ item.id }}"
+        bgp_asn: "{{ item.config_context.bgp.asn }}"
+        bgp_router_id: "{{ item.config_context.bgp.router_id }}"
+        bgp_sessions: >-
+          {{ nb_sessions.json.results
+             | selectattr('device', 'defined')
+             | rejectattr('device', 'none')
+             | selectattr('remote_address', 'defined')
+             | rejectattr('remote_address', 'none')
+             | selectattr('device.id', 'equalto', item.id)
+             | list }}
+      loop: "{{ nb_devices.json.results }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when: item.primary_ip4 is not none
+
+    - name: 検出結果
+      ansible.builtin.debug:
+        msg: >-
+          {{ groups['netbox_routers'] | default([]) | length }} 台のルータ、
+          {{ nb_sessions.json.count }} 件の有効な BGP セッションを NetBox から取得しました。

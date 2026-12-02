@@ -1,0 +1,101 @@
+name: netbox-bgp-lab
+
+x-netbox-environment: &netbox-environment
+  DB_HOST: postgres
+  DB_PORT: "5432"
+  DB_NAME: netbox
+  DB_USER: netbox
+  DB_PASSWORD: ${NETBOX_DB_PASSWORD:?make init を実行して .env を作成してください}
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_PASSWORD: ${NETBOX_REDIS_PASSWORD:?make init を実行して .env を作成してください}
+  REDIS_DATABASE: "0"
+  REDIS_CACHE_HOST: redis
+  REDIS_CACHE_DATABASE: "1"
+  SECRET_KEY: ${NETBOX_SECRET_KEY:?make init を実行して .env を作成してください}
+  API_TOKEN_PEPPER_1: ${NETBOX_API_PEPPER:?make init を実行して .env を作成してください}
+  SUPERUSER_NAME: admin
+  SUPERUSER_EMAIL: admin@example.com
+  SUPERUSER_PASSWORD: ${NETBOX_ADMIN_PASSWORD:?make init を実行して .env を作成してください}
+  SKIP_SUPERUSER: "false"
+  ALLOWED_HOSTS: "*"
+  CSRF_TRUSTED_ORIGINS: "http://localhost:8000 http://127.0.0.1:8000"
+  TIME_ZONE: Asia/Tokyo
+  RELEASE_CHECK_URL: https://api.github.com/repos/netbox-community/netbox/releases
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: netbox
+      POSTGRES_USER: netbox
+      POSTGRES_PASSWORD: ${NETBOX_DB_PASSWORD:?}
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -q -t 2 -d netbox -U netbox"]
+      start_period: 20s
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command:
+      - sh
+      - -c
+      - redis-server --appendonly yes --requirepass "$${REDIS_PASSWORD}"
+    environment:
+      REDIS_PASSWORD: ${NETBOX_REDIS_PASSWORD:?}
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$${REDIS_PASSWORD}\" ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  netbox:
+    build:
+      context: ./netbox
+      args:
+        NETBOX_VERSION: ${NETBOX_VERSION:-v4.7.6-5.1.2}
+    image: netbox-bgp-lab/netbox:${NETBOX_VERSION:-v4.7.6-5.1.2}
+    restart: unless-stopped
+    user: "netbox:root"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment: *netbox-environment
+    ports:
+      - "8000:8080"
+    volumes:
+      - netbox-media:/opt/netbox/netbox/media
+    healthcheck:
+      test: ["CMD", "/opt/netbox/health.sh"]
+      start_period: 300s
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  netbox-worker:
+    image: netbox-bgp-lab/netbox:${NETBOX_VERSION:-v4.7.6-5.1.2}
+    restart: unless-stopped
+    user: "netbox:root"
+    depends_on:
+      netbox:
+        condition: service_healthy
+    environment: *netbox-environment
+    command:
+      - /opt/netbox/venv/bin/python
+      - /opt/netbox/netbox/manage.py
+      - rqworker
+
+volumes:
+  postgres-data:
+  redis-data:
+  netbox-media:

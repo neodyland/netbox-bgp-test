@@ -1,0 +1,62 @@
+---
+- import_playbook: _discover.yml
+
+- name: VyOS の BGP セッションと経路を確認
+  hosts: netbox_routers
+  gather_facts: false
+  vars_files:
+    - ../vars/common.yml
+  vars:
+    ansible_connection: ansible.netcommon.network_cli
+    ansible_network_os: vyos.vyos.vyos
+    ansible_user: "{{ vyos_user }}"
+    ansible_password: "{{ vyos_password }}"
+    ansible_become: false
+  tasks:
+    - name: 全セッションが Established になるまで待機
+      vyos.vyos.vyos_command:
+        commands:
+          - show ip bgp summary
+      register: bgp_summary
+      until: >-
+        (bgp_summary.stdout[0] | regex_findall('Established') | length)
+        == (bgp_sessions | length)
+      retries: 18
+      delay: 5
+      changed_when: false
+
+    - name: BGP サマリを表示
+      ansible.builtin.debug:
+        var: bgp_summary.stdout_lines[0]
+
+    - name: Established 数
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }}:
+          {{ bgp_summary.stdout[0] | regex_findall('Established') | length }}
+          / {{ bgp_sessions | length }} sessions Established
+
+    - name: 学習した BGP 経路を表示
+      vyos.vyos.vyos_command:
+        commands:
+          - show ip route bgp
+      register: bgp_routes
+      changed_when: false
+
+    - name: BGP 経路
+      ansible.builtin.debug:
+        var: bgp_routes.stdout_lines[0]
+
+    - name: ループバック間の疎通確認 (BGP 経由)
+      vyos.vyos.vyos_command:
+        commands:
+          - "ping {{ hostvars[item].bgp_router_id }} count 3"
+      loop: "{{ groups['netbox_routers'] | difference([inventory_hostname]) }}"
+      loop_control:
+        label: "{{ item }} ({{ hostvars[item].bgp_router_id }})"
+      register: ping_result
+      until: "'0% packet loss' in ping_result.stdout[0]"
+      retries: 6
+      delay: 5
+      failed_when: "'0% packet loss' not in ping_result.stdout[0]"
+      changed_when: false

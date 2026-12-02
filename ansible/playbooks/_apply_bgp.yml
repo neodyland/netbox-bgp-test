@@ -1,0 +1,75 @@
+---
+# Push the rendered BGP configuration to each VyOS router.
+- name: VyOS に BGP 設定を投入
+  hosts: netbox_routers
+  gather_facts: false
+  vars_files:
+    - ../vars/common.yml
+  vars:
+    ansible_connection: ansible.netcommon.network_cli
+    ansible_network_os: vyos.vyos.vyos
+    ansible_user: "{{ vyos_user }}"
+    ansible_password: "{{ vyos_password }}"
+    ansible_become: false
+  tasks:
+    - name: NetBox の BGP 情報 (config_context) を確認
+      ansible.builtin.assert:
+        that:
+          - bgp_asn is defined
+          - bgp_router_id is defined
+        fail_msg: >-
+          {{ inventory_hostname }} の config_context.bgp (asn, router_id) が
+          NetBox に設定されていません。
+
+    - name: セッションの local_as がデバイスの ASN と一致するか確認
+      ansible.builtin.assert:
+        that:
+          - item.local_as.asn | int == bgp_asn | int
+        fail_msg: >-
+          {{ inventory_hostname }}: セッション "{{ item.name }}" の local_as
+          ({{ item.local_as.asn }}) がデバイスの ASN ({{ bgp_asn }}) と一致しません。
+      loop: "{{ bgp_sessions }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: 現在の BGP 設定を確認
+      vyos.vyos.vyos_command:
+        commands:
+          - "show configuration commands | match bgp"
+      register: current_bgp
+      changed_when: false
+      failed_when: false
+
+    - name: BGP 設定が既にあるか記録
+      ansible.builtin.set_fact:
+        bgp_exists: "{{ (current_bgp.stdout | default([]) | first | default('')) | trim | length > 0 }}"
+
+    - name: 生成先ディレクトリを作成
+      ansible.builtin.file:
+        path: "{{ build_dir }}"
+        state: directory
+        mode: "0755"
+      delegate_to: localhost
+
+    - name: VyOS 設定をレンダリング
+      ansible.builtin.template:
+        src: ../templates/vyos_bgp.j2
+        dest: "{{ build_dir }}/{{ inventory_hostname }}.set"
+        mode: "0644"
+      delegate_to: localhost
+
+    - name: VyOS に設定を適用
+      vyos.vyos.vyos_config:
+        src: "{{ build_dir }}/{{ inventory_hostname }}.set"
+        # The file may start with `delete protocols bgp`; load it verbatim
+        # instead of letting the module compute a delta.
+        match: none
+        save: true
+        comment: "netbox-bgp sync"
+      register: bgp_apply
+
+    - name: 適用結果
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }}: {{ bgp_sessions | length }} peers /
+          {{ '設定を更新しました' if bgp_apply.changed else '変更なし' }}

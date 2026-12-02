@@ -1,0 +1,12 @@
+.env
+.venv/
+.cache/
+__pycache__/
+*.pyc
+ansible/build/
+ansible/collections/
+clab/clab-*/
+clab/vyos/rootfs.tar
+clab/vyos/live/
+*.iso
+netbox/*.iso

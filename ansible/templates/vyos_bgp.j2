@@ -1,0 +1,27 @@
+{#-
+  VyOS 1.5 BGP configuration rendered from NetBox.
+
+  Variables:
+    bgp_asn        - the device's AS number (config_context.bgp.asn)
+    bgp_router_id  - loopback /32 used as router-id (config_context.bgp.router_id)
+    bgp_sessions   - active netbox-bgp sessions whose device is this router
+
+  The playbook pushes this as a full replacement of the BGP tree, so the file
+  starts by deleting the old configuration: NetBox is the source of truth.
+-#}
+{{ 'delete protocols bgp' if bgp_exists | default(true) else '' }}
+set interfaces loopback lo address {{ bgp_router_id }}/32
+set protocols bgp system-as {{ bgp_asn }}
+set protocols bgp parameters router-id {{ bgp_router_id }}
+set protocols bgp parameters log-neighbor-changes
+{% for session in bgp_sessions %}
+{% set peer = session.remote_address.address.split('/')[0] %}
+set protocols bgp neighbor {{ peer }} remote-as {{ session.remote_as.asn }}
+set protocols bgp neighbor {{ peer }} description '{{ (session.description or session.name or peer) | replace("'", "") }}'
+set protocols bgp neighbor {{ peer }} address-family ipv4-unicast
+set protocols bgp neighbor {{ peer }} address-family ipv4-unicast soft-reconfiguration inbound
+{% if session.max_prefixes %}
+set protocols bgp neighbor {{ peer }} address-family ipv4-unicast maximum-prefix {{ session.max_prefixes }}
+{% endif %}
+{% endfor %}
+set protocols bgp address-family ipv4-unicast network {{ bgp_router_id }}/32

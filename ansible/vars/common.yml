@@ -1,0 +1,12 @@
+---
+# Common settings for every playbook.
+netbox_url: "{{ lookup('env', 'NETBOX_URL') | default('http://127.0.0.1:8000', true) }}"
+netbox_token: "{{ lookup('env', 'NETBOX_TOKEN') | default('', true) }}"
+netbox_auth_header: "Bearer {{ netbox_token }}"
+
+# Rendered VyOS "set" files are written here before being pushed.
+build_dir: "{{ playbook_dir }}/../build"
+
+# Containerlab's VyOS nodes ship with admin/admin.
+vyos_user: admin
+vyos_password: admin
