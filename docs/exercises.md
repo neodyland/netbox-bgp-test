@@ -58,8 +58,10 @@
    show ip bgp neighbors 10.0.12.2 | include Description
    ```
 
-`make sync` は BGP ツリーを作り直すため、この時点でセッションが
-一瞬ダウンします。`make verify` で再確立を確認できます。
+差分適用なので、この変更で生成されるのは `description` の `set` 1 行だけです。
+neighbor は削除されないため、**セッションは切れません**。`make sync` の
+debug 出力で `deletes: []` / `sets: [description ...]` になっていることを
+確認してください。
 
 ---
 
@@ -75,7 +77,8 @@ NetBox の Status は Ansible のフィルタ条件です (`status=active` の�
    show ip bgp summary
    ```
 
-   `10.0.12.2` の neighbor が消えているはずです。
+   `10.0.12.2` の neighbor が消えているはずです。他のピア
+   (`10.0.13.2`) はそのまま残ります。
 
 4. ループバック ping も失敗することを確認
 
@@ -165,8 +168,9 @@ NetBox が正であることを確認する実験です。
 
    `10.0.99.1` が消え、NetBox にある 2 ピアだけに戻ります。
 
-これは「`delete protocols bgp` で全部消して作り直す」実装の副作用でも
-あります。差分適用にしたい場合はシナリオ 8 を参照してください。
+このとき削除されるのは、差分計算で「望ましい設定に存在しない neighbor」と
+判定された `10.0.99.1` だけです。既存の 2 ピアには触れないため、
+セッションは維持されます。
 
 ---
 
@@ -257,32 +261,61 @@ make verify
 
 ---
 
-## 8. 差分適用に改造する 【発展】
+## 8. 差分の内訳と no-op を確認する
 
-現在の実装は毎回 `delete protocols bgp` するため、変更時にセッションが
-切れます。実運用に近づけるには、次のような流れに変えます。
+`make sync` は実行コンフィグと望ましい設定を比較し、差分だけを送ります。
+この動きを観察します。
 
-1. `vyos.vyos.vyos_command` で現在の設定を取得
+1. 何も変更せずに `make sync` を実行
+
+   各ホストで `deletes: []` / `sets: []` / `changed: false` となり、
+   `差分なし・変更なし` と表示されます。VyOS には何も送られません。
+
+2. NetBox で `r1-r2` の Description を変更して、`make plan` を実行
+
+   適用前に差分だけを確認できます。`make sync` と同じ debug 出力が出ます。
 
    ```
-   show configuration commands | match '^set protocols bgp'
+   deletes: []
+   sets:
+     - set protocols bgp neighbor 10.0.12.2 description 'r1 <-> r2 (practice)'
    ```
 
-2. テンプレートが生成した `set` 行との差分を計算
-   - 追加行: 生成側にだけある行
-   - 削除行: 現状側にだけある行
-3. 追加だけなら `vyos_config lines: [...]` で適用
-4. 削除は子ノードから順に `delete` する
-   (例: `delete protocols bgp neighbor 10.0.12.2` で neighbor 配下ごと消える)
-5. 差分がなければタスクをスキップ (`when: diff.added or diff.removed`)
+   neighbor 全体の削除や `delete protocols bgp` は出ません。
 
-注意点:
+3. VyOS に管理外の設定を足す
 
-- VyOS の `show configuration commands` は引用符や並び順が生成側と
-  一致しないことがあります。比較前に正規化が必要です。
-- `delete protocols bgp neighbor X` は X 配下の設定をまとめて消せるので、
-  リーフごとに delete するより安全です。
-- 削除と追加を 1 コミットにまとめると、意図しない瞬間的な設定を避けられます。
+   ```bash
+   sudo docker exec -it clab-netbox-bgp-r1 su - admin
+   configure
+   set protocols bgp parameters bestpath as-path multipath-relax
+   commit
+   save
+   exit
+   ```
+
+4. `make sync` の debug 出力で `unmanaged` を確認
+
+   ```
+   unmanaged:
+     - set protocols bgp parameters bestpath as-path multipath-relax
+   ```
+
+   このラボが解釈しない設定は削除されず、そのまま残ります。
+
+5. 差分ロジックのテスト
+
+   ```bash
+   make test
+   ```
+
+   neighbor 追加/削除、description 変更、max-prefix 変更、AF 削除などの
+   ケースが実行されます。実装は
+   [ansible/filter_plugins/vyos_bgp_delta.py](../ansible/filter_plugins/vyos_bgp_delta.py)
+   です。管理対象を増やしたいときは、パーサと比較処理にフィールドを追加します。
+
+**注意**: 差分の比較は「このラボが管理するフィールド」に限定されます。
+NetBox に存在しないからといって、未知の BGP 設定を勝手に消すことはありません。
 
 ---
 

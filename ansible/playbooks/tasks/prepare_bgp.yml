@@ -1,0 +1,60 @@
+    - name: NetBox の BGP 情報 (config_context) を確認
+      ansible.builtin.assert:
+        that:
+          - bgp_asn is defined
+          - bgp_router_id is defined
+        fail_msg: >-
+          {{ inventory_hostname }} の config_context.bgp (asn, router_id) が
+          NetBox に設定されていません。
+
+    - name: セッションの local_as がデバイスの ASN と一致するか確認
+      ansible.builtin.assert:
+        that:
+          - item.local_as.asn | int == bgp_asn | int
+        fail_msg: >-
+          {{ inventory_hostname }}: セッション "{{ item.name }}" の local_as
+          ({{ item.local_as.asn }}) がデバイスの ASN ({{ bgp_asn }}) と一致しません。
+      loop: "{{ bgp_sessions }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: 現在の設定を取得
+      vyos.vyos.vyos_command:
+        commands:
+          - show configuration commands
+      register: current_config
+      changed_when: false
+
+    - name: 生成先ディレクトリを作成
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "{{ build_dir }}"
+        - "{{ build_dir }}/backup"
+      delegate_to: localhost
+
+    - name: 望ましい設定をレンダリング
+      ansible.builtin.template:
+        src: ../templates/vyos_bgp.j2
+        dest: "{{ build_dir }}/{{ inventory_hostname }}.set"
+        mode: "0644"
+      delegate_to: localhost
+
+    - name: 望ましい設定を読み込む
+      ansible.builtin.set_fact:
+        desired_bgp_config: >-
+          {{ lookup('ansible.builtin.file', build_dir + '/' + inventory_hostname + '.set') }}
+
+    - name: 差分を計算
+      ansible.builtin.set_fact:
+        bgp_plan: "{{ current_config.stdout[0] | vyos_bgp_delta(desired_bgp_config) }}"
+
+    - name: 差分を表示
+      ansible.builtin.debug:
+        msg:
+          changed: "{{ bgp_plan.changed }}"
+          deletes: "{{ bgp_plan.deletes }}"
+          sets: "{{ bgp_plan.sets }}"
+          unmanaged: "{{ bgp_plan.unmanaged }}"

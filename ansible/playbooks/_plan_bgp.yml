@@ -1,0 +1,16 @@
+---
+# Show what would change, without touching the router.
+- name: VyOS への差分をプレビュー
+  hosts: netbox_routers
+  gather_facts: false
+  vars_files:
+    - ../vars/common.yml
+  vars:
+    ansible_connection: ansible.netcommon.network_cli
+    ansible_network_os: vyos.vyos.vyos
+    ansible_user: "{{ vyos_user }}"
+    ansible_password: "{{ vyos_password }}"
+    ansible_become: false
+  tasks:
+    - name: 実行コンフィグとの差分を計算
+      ansible.builtin.import_tasks: tasks/prepare_bgp.yml

@@ -107,19 +107,23 @@ make sync
   ├─ Play 2: _apply_bgp.yml (r1/r2/r3, network_cli)
   │   ├─ assert: config_context が存在する
   │   ├─ assert: 各 Session の local_as == デバイス ASN
+  │   ├─ vyos_command: show configuration commands
   │   ├─ template: vyos_bgp.j2 → ansible/build/<host>.set
-  │   └─ vyos_config: src=<host>.set, save=true
+  │   ├─ filter: vyos_bgp_delta(running, desired) → commands
+  │   ├─ changed なら vyos_config: lines=commands, match=none, save=true
+  │   └─ changed でなければ何も送らない
   │
   └─ 完了
 ```
 
 `_render_bgp.yml` は Play 2 の template までを実行し、VyOS には接続しません。
 CI やレビューで「どの設定が生成されるか」を確認する用途です。
+`_plan_bgp.yml` (`make plan`) は VyOS に接続して差分を計算しますが、
+`vyos_config` は実行しません。適用前のレビューに使えます。
 
-### 生成される設定 (r1 の例)
+### 望ましい設定 (r1 の例)
 
 ```
-delete protocols bgp
 set interfaces loopback lo address 10.255.0.1/32
 set protocols bgp system-as 65001
 set protocols bgp parameters router-id 10.255.0.1
@@ -129,9 +133,39 @@ set protocols bgp neighbor 10.0.12.2 remote-as 65002
 set protocols bgp address-family ipv4-unicast network 10.255.0.1/32
 ```
 
-BGP が設定済みなら `delete protocols bgp` でツリーを消してから作り直すため、
-NetBox から削除したピアも確実に消えます。一方で、変更時はセッションが
-一度ダウンします。ラボでは「収束」を優先した割り切りです。
+これは「あるべき状態」であり、そのまま投入するものではありません。
+`ansible/filter_plugins/vyos_bgp_delta.py` が実行コンフィグと比較し、
+足りない行・変わった行・消すべき行だけを生成します。
+
+### 差分適用の仕組み
+
+`show configuration commands` の出力と、テンプレートが生成した `set` 行を
+同じモデルにパースして比較します。
+
+| 状況 | 生成されるコマンド |
+|---|---|
+| ピア追加 | 新しい neighbor の `set` 行一式 |
+| ピア削除 | `delete protocols bgp neighbor <ip>` (配下ごと) |
+| description 変更 | `set ... description '...'` のみ |
+| description 削除 | `delete ... description` |
+| max-prefix 変更 | `set ... maximum-prefix <n>` |
+| max-prefix 削除 | `delete ... maximum-prefix` |
+| address-family 削除 | `delete ... address-family ipv4-unicast` (子はまとめて消える) |
+| network 追加/削除 | 該当行の `set` / `delete` |
+| loopback 変更 | 旧アドレスの `delete` + 新アドレスの `set` |
+| 差分なし | コマンドなし (デバイスへ何も送らない) |
+
+削除は「消える親ノード」単位でまとめます。たとえば neighbor 自体が
+消える場合は、その下の description や maximum-prefix を個別に消さず、
+`delete protocols bgp neighbor <ip>` 1 行にします。反対に description だけ
+変わった場合は neighbor を消さないため、セッションは切断されません。
+
+このラボが解釈しない BGP 設定 (例: `set protocols bgp parameters bestpath ...`)
+は削除せず、`unmanaged` として debug に表示します。管理対象を広げたいときは
+パーサと差分ロジックにフィールドを追加します。
+
+`make test` で差分ロジックのユニットテスト (neighbor 追加/削除、description
+変更、max-prefix 変更、AF 削除など) を実行できます。
 
 ### なぜ Ansible のインベントリを手書きしないのか
 
@@ -146,8 +180,8 @@ NetBox から削除したピアも確実に消えます。一方で、変更時�
 |---|---|
 | ピアの追加 | NetBox UI / API (両方向) |
 | ルータの追加 | `clab/lab.clab.yml` + `scripts/seed_netbox.py` |
-| 設定の項目を増やす | `ansible/templates/vyos_bgp.j2` と Session のフィールド |
-| 差分適用にする | `_apply_bgp.yml` を `show configuration commands` との diff 方式に変更 |
+| 設定の項目を増やす | `ansible/templates/vyos_bgp.j2`、`vyos_bgp_delta.py`、Session のフィールド |
+| 差分ルールを増やす | `ansible/filter_plugins/vyos_bgp_delta.py` のパーサ / 比較処理 |
 | BFD を有効化 | `extra_attributes` に `bfd: true` を入れ、テンプレートで展開 |
 | ポリシー (prefix-list / route-map) | netbox-bgp の Prefix List / Routing Policy モデルを追加し、テンプレートで参照 |
 

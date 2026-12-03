@@ -148,39 +148,56 @@ BGP ピアは netbox-bgp の **BGP Session** として登録します。
 
 インベントリファイルにルータを手書きする必要はありません。
 
-### 3. 設定生成と投入
+### 3. 差分計算と投入
 
-`ansible/templates/vyos_bgp.j2` が VyOS の `set` コマンドを生成し、
-`vyos.vyos.vyos_config` が SSH 経由で投入します。
-生成される設定の例 (r1):
+`ansible/templates/vyos_bgp.j2` が「望ましい設定」を生成し、
+`ansible/playbooks/_apply_bgp.yml` が実行コンフィグとの差分だけを投入します。
+
+1. VyOS で `show configuration commands` を実行
+2. テンプレートから望ましい `set` 行を生成
+3. フィルタ `vyos_bgp_delta` が両者を比較
+4. 差分があるときだけ `vyos.vyos.vyos_config` で投入
+
+生成される望ましい設定の例 (r1):
 
 ```
-delete protocols bgp
 set interfaces loopback lo address 10.255.0.1/32
 set protocols bgp system-as 65001
 set protocols bgp parameters router-id 10.255.0.1
 set protocols bgp parameters log-neighbor-changes
 set protocols bgp neighbor 10.0.12.2 remote-as 65002
 set protocols bgp neighbor 10.0.12.2 description 'r1 <-> r2 eBGP'
-set protocols bgp neighbor 10.0.12.2 address-family ipv4-unicast soft-reconfiguration inbound
 set protocols bgp neighbor 10.0.12.2 address-family ipv4-unicast
+set protocols bgp neighbor 10.0.12.2 address-family ipv4-unicast soft-reconfiguration inbound
 set protocols bgp neighbor 10.0.12.2 address-family ipv4-unicast maximum-prefix 100
 set protocols bgp neighbor 10.0.13.2 remote-as 65003
 ...
 set protocols bgp address-family ipv4-unicast network 10.255.0.1/32
 ```
 
-**設計上の割り切り**: BGP が設定済みなら毎回 `delete protocols bgp` してから
-作り直すため、設定に変更があると BGP セッションが一度切れます。練習用に「NetBox の
-内容に完全に収束させる」ことを優先した実装です。差分適用にしたい場合は
-[exercises.md](docs/exercises.md) の発展課題を参照してください。
+差分のルール:
+
+| 変更 | 生成されるコマンド |
+|---|---|
+| ピア追加 | その neighbor の `set` 行だけ |
+| ピア削除 | `delete protocols bgp neighbor <ip>` |
+| description 変更 | `set ... description '...'` のみ (セッションは切れない) |
+| max-prefix 変更/削除 | 該当行の `set` / `delete` のみ |
+| 差分なし | 何も送らない (no-op) |
+
+`delete protocols bgp` のような全削除は行いません。管理対象外の BGP 設定
+(このラボが解釈しない行) は消さずに残し、`unmanaged` として表示します。
+差分計算の実装は [ansible/filter_plugins/vyos_bgp_delta.py](ansible/filter_plugins/vyos_bgp_delta.py)、
+テストは [tests/test_vyos_bgp_delta.py](tests/test_vyos_bgp_delta.py) です。
 
 ## よく使うコマンド
 
 ```bash
 make help          # ターゲット一覧
-make render        # VyOS には触らず、生成される設定だけ確認 (ansible/build/*.set)
-make sync          # NetBox → VyOS 反映
+make render        # VyOS には触らず、望ましい設定だけ確認 (ansible/build/*.set)
+make plan          # VyOS に問い合わせ、適用する差分だけを表示 (変更なし)
+make sync          # NetBox → VyOS へ差分適用 (差分は debug で表示)
+make test          # 差分計算ロジックのユニットテスト
 make verify        # セッション Established とループバック間 ping を確認
 make status        # コンテナ状態
 make logs          # NetBox のログ
@@ -198,12 +215,13 @@ cat ansible/build/r1.set
 
 詳細は [docs/exercises.md](docs/exercises.md) を参照してください。
 
-1. **ピアの説明を変える** — NetBox で Session の Description を編集 → `make sync` → `show ip bgp neighbors` で確認
-2. **ピアを止める** — Status を `Planned` に変更 → `make sync` → neighbor が消えることを確認
-3. **max-prefix を変える** — 100 → 10 に変更 → 設定と `show ip bgp neighbors` を確認
+1. **ピアの説明を変える** — Description を編集 → `make sync` → description 行だけが更新され、セッションは切れない
+2. **ピアを止める** — Status を `Planned` に変更 → `make sync` → 該当 neighbor だけ削除
+3. **max-prefix を変える** — 100 → 10 に変更 → 該当行だけ更新
 4. **API を叩く** — curl で Session 一覧を取得し、Ansible と同じデータを見る
 5. **4 台目を追加する** — topology と seed を拡張して r4 を追加 (発展)
-6. **差分適用に改造する** — 毎回のフルリプレイスを、差分だけ適用する方式に変更 (発展)
+6. **ドリフトを直す** — VyOS に手で足した嘘のピアが `make sync` で消えることを確認
+7. **管理外設定の扱い** — ラボが解釈しない BGP 設定が残ることを確認 (発展)
 
 ## トラブルシューティング
 
@@ -258,20 +276,27 @@ Containerlab の VyOS は `admin:admin` で起動し、SSH 鍵も自動投入さ
 │       └── build-image.sh
 ├── ansible/
 │   ├── requirements.yml      # netbox.netbox / vyos.vyos
-│   ├── inventory/hosts.yml   # 空 (NetBox から動的検出)
+│   ├── inventory/hosts.yml   # localhost のみ (ルータは NetBox から動的検出)
 │   ├── playbooks/
 │   │   ├── _discover.yml     # NetBox → Ansible インベントリ
-│   │   ├── _render_bgp.yml   # 設定生成のみ
-│   │   ├── _apply_bgp.yml    # VyOS へ投入
+│   │   ├── _render_bgp.yml   # 望ましい設定の生成のみ
+│   │   ├── _plan_bgp.yml     # 差分のプレビュー
+│   │   ├── _apply_bgp.yml    # 差分適用
+│   │   ├── tasks/prepare_bgp.yml # 共通処理 (取得・生成・差分計算)
 │   │   ├── sync_bgp.yml
+│   │   ├── plan_bgp.yml
 │   │   ├── render_bgp.yml
 │   │   └── verify_bgp.yml
+│   ├── filter_plugins/
+│   │   └── vyos_bgp_delta.py # 実行コンフィグとの差分計算
 │   └── templates/vyos_bgp.j2
 ├── scripts/
 │   ├── init-env.sh
 │   ├── netbox-token.sh
 │   ├── wait-netbox.sh
 │   └── seed_netbox.py        # ラボデータ投入 (冪等)
+├── tests/
+│   └── test_vyos_bgp_delta.py # 差分ロジックのユニットテスト
 └── docs/
     ├── architecture.md
     └── exercises.md
@@ -281,7 +306,11 @@ Containerlab の VyOS は `admin:admin` で起動し、SSH 鍵も自動投入さ
 
 - このラボは BGP ピア管理の練習用です。BFD、route-map、prefix-list の
   自動生成、NetBox への逆同期 (VyOS → NetBox) は実装していません。
-- 毎回 BGP ツリーを作り直すため、変更時はセッションが落ちます。
+- 差分適用の対象は、このラボが解釈するフィールド (system-as、router-id、
+  neighbor、address-family、network、loopback) だけです。NetBox が管理しない
+  BGP 設定を手で足した場合は削除せず、`unmanaged` として表示します。
+- description や max-prefix の変更は該当行の set だけで済みますが、
+  neighbor の追加・削除や remote-as の変更では該当セッションが切れます。
 - netbox-bgp の Peer Group は「デフォルトを継承しない」仕様です。
   このラボではドキュメント目的で Session に紐付けているだけで、
   Ansible は Peer Group の値を展開しません。

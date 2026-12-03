@@ -16,7 +16,7 @@ else
 CLAB := sudo containerlab
 endif
 
-.PHONY: help init netbox token seed venv render sync verify deploy vyos-image up down status logs clean
+.PHONY: help init netbox token seed venv render plan sync verify test deploy vyos-image up down status logs clean
 
 help: ## このヘルプを表示
 	@echo "netbox-bgp 練習台"
@@ -53,11 +53,17 @@ venv: .venv/.ansible-ready ## Ansible 実行環境とコレクションを用意
 render: venv ## NetBox から設定を生成するだけ（VyOS には投入しない）
 	set -a; . ./.env; set +a; $(ANSIBLE) ansible/playbooks/render_bgp.yml
 
-sync: venv ## NetBox のピア情報を VyOS に反映
+plan: venv ## 差分を表示する（VyOS へは適用しない）
+	set -a; . ./.env; set +a; $(ANSIBLE) ansible/playbooks/plan_bgp.yml
+
+sync: venv ## NetBox のピア情報を VyOS に差分適用
 	set -a; . ./.env; set +a; $(ANSIBLE) ansible/playbooks/sync_bgp.yml
 
 verify: venv ## BGP セッションと経路を確認
 	set -a; . ./.env; set +a; $(ANSIBLE) ansible/playbooks/verify_bgp.yml
+
+test: venv ## 差分計算ロジックのユニットテスト
+	$(PY) -m unittest discover -s tests -v
 
 vyos-image: ## VyOS ISO からコンテナイメージを作成: make vyos-image ISO=/path/to/vyos.iso
 	@test -n "$(ISO)" || { echo "usage: make vyos-image ISO=/path/to/vyos-1.5-stream.iso"; exit 1; }
